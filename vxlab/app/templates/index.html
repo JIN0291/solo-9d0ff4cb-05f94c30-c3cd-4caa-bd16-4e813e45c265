@@ -19,7 +19,10 @@
   <button id="btn-next" type="button">下一步 ▶</button>
   <button id="btn-last" type="button">末步 ⏭</button>
   <select id="step-select" aria-label="选择步骤"></select>
+  <span id="req-status" class="req-status" role="status">就绪</span>
 </nav>
+
+<div id="net-banner" class="net-banner" hidden></div>
 
 <main>
   <section class="card">
@@ -85,6 +88,7 @@
   window.STEPS_META = {{ steps_meta | tojson }};
   window.SCENARIO = {{ scenario | tojson }};
 </script>
+<script src="{{ url_for('static', filename='coord.js') }}"></script>
 <script src="{{ url_for('static', filename='app.js') }}"></script>
 </body>
 </html>

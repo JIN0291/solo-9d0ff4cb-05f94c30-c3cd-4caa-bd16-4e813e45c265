@@ -59,6 +59,21 @@ PYTHONPATH=.pylibs:app python3 app/app.py
 - 试发表单填 VNI + 目的 MAC（支持 `aa:bb:..`、`aabb.ccdd.eeff`、`aa-bb-..` 写法，自动归一化），
   两路结果都显示选中的目的 VTEP，并核对该端同一 VNI 的实际接入，给出投递结果或首个丢包环节。
 
+### 翻步 / 试发的并发联动（前端代际协调）
+
+翻步与试发都会并行请求“步骤资料（接入表、RIB、事件）”和“双发端试发结论”，
+回包顺序不可控。`app/static/coord.js` 用单调递增的代际号统一协调：
+
+- 每次翻步或试发开启新代际；只有最新代际的回包允许落地，**旧代际的结果与报错
+  一律丢弃**，杜绝“先贴新结论、又被旧 VNI/旧步骤回包覆盖”的串台。
+- 等待回包期间仍可继续翻步或试发；两种操作都从**最近选中的步骤**出发，翻步
+  自动携带**最后一次提交**的 VNI/MAC（仅点提交或快速填入才算提交）。
+- 同代际的步骤资料与双发端结论**一起更新**，参数采用最后提交值，不会出现半成品视图。
+- 取数硬失败（断网、5xx 等）：顶部横幅提示并提供重试；若此前已有完整排查结果，
+  则恢复该步与结果，后续翻步/试发/重试均从恢复后的步骤开始。
+- 试发参数被后端判错（400）：切到所选步骤，随该步资料显示本次错误；该视图不
+  覆盖最近一次完整结果，之后再遇硬失败时恢复的仍是完整结果。
+
 API：
 
 - `GET /api/scenario`：场景元数据
@@ -68,9 +83,14 @@ API：
 ## 自测
 
 ```bash
-python3 -I tests/test_vxlab.py          # 仅引擎（标准库即可）
-# 安装 Flask 后同一条命令会自动追加 5 项 Web API 测试，共 14 项
+python3 -I tests/test_vxlab.py          # 引擎 + Flask API（标准库即可跑引擎；
+                                        # .pylibs 中有 Flask 时共 14 项全跑）
+node --test tests/test_coord.mjs        # 前端代际协调器：倒序回包/失败恢复/参数报错（8 项）
+node tests/test_browser.mjs             # 可选：jsdom 端到端 5 场景，需先启动本服务并安装 jsdom
 ```
+
+`test_browser.mjs` 为可选端到端测试，需要本机有 Node 与 jsdom（仓库本身保持零
+运行时依赖），运行方式见该文件头注释；未安装 jsdom 时自动跳过。
 
 ## 目录结构
 
@@ -81,8 +101,14 @@ vxlab/
 │   ├── engine.py         # 重放引擎：RIB 推导 + 单播试发（纯标准库）
 │   ├── scenario.py       # 内置迁移样例
 │   ├── templates/index.html
-│   └── static/{app.js,style.css}
-├── tests/test_vxlab.py
+│   └── static/
+│       ├── coord.js      # 翻步/试发代际协调器（无 DOM 依赖，可独立单测）
+│       ├── app.js        # DOM 渲染与事件接线
+│       └── style.css
+├── tests/
+│   ├── test_vxlab.py     # 引擎 + Flask API（unittest）
+│   ├── test_coord.mjs    # 协调器并发规则（node --test）
+│   └── test_browser.mjs  # 可选 jsdom 端到端场景
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt

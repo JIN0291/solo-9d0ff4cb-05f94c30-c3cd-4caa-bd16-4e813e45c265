@@ -1,12 +1,15 @@
-/* Offline VXLAN/EVPN troubleshooting SPA — vanilla JS, no dependencies. */
+/* Offline VXLAN/EVPN troubleshooting SPA — vanilla JS, no dependencies.
+ *
+ * 本文件只负责 DOM 渲染与事件接线；翻步 / 试发的并发、过期回包丢弃与失败
+ * 恢复全部在 coord.js 的 VxlabCoord 协调器中完成（可独立单测）。
+ */
 (function () {
   "use strict";
 
   const META = window.STEPS_META;
   const SCENARIO = window.SCENARIO;
   const VTEP_MAP = Object.fromEntries(SCENARIO.vteps.map((v) => [v.id, v]));
-  let current = 0;
-  let lastForm = { vni: "100", mac: "00:1a:2b:3c:4d:5e" };
+  const INITIAL_FORM = { vni: "100", mac: "00:1a:2b:3c:4d:5e" };
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) =>
@@ -15,7 +18,7 @@
     }[c]));
 
   // --------------------------------------------------------------------------
-  // navigation
+  // navigation chrome
   // --------------------------------------------------------------------------
 
   const select = $("step-select");
@@ -26,45 +29,87 @@
     select.appendChild(opt);
   });
 
-  function gotoStep(idx) {
-    idx = Math.max(0, Math.min(META.length - 1, idx));
-    current = idx;
-    Promise.all([
-      fetch(`/api/steps/${idx}`).then((r) => r.json()),
-      fetch(
-        `/api/probe?step=${idx}&vni=${encodeURIComponent(lastForm.vni)}` +
-        `&mac=${encodeURIComponent(lastForm.mac)}`
-      ).then((r) => r.json()),
-    ])
-      .then(([step, probeData]) => {
-        renderStep(step);
-        if (probeData.error) {
-          renderProbeError(probeData.error);
-        } else {
-          renderProbe(probeData);
-        }
-      })
-      .catch((e) => renderProbeError(String(e)));
+  function syncNav(idx) {
+    select.value = idx;
+    $("step-label").textContent = `步骤 ${idx} / ${META.length - 1}`;
   }
 
-  $("btn-first").addEventListener("click", () => gotoStep(0));
-  $("btn-prev").addEventListener("click", () => gotoStep(current - 1));
-  $("btn-next").addEventListener("click", () => gotoStep(current + 1));
-  $("btn-last").addEventListener("click", () => gotoStep(META.length - 1));
-  select.addEventListener("change", (e) => gotoStep(Number(e.target.value)));
-  document.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT") return;
-    if (e.key === "ArrowLeft") gotoStep(current - 1);
-    if (e.key === "ArrowRight") gotoStep(current + 1);
-  });
+  function syncForm(form) {
+    // 视图落地时，输入框与“最后提交”的参数保持一致（含快速填入按钮）。
+    $("in-vni").value = form.vni;
+    $("in-mac").value = form.mac;
+  }
+
+  // --------------------------------------------------------------------------
+  // fetch helpers —— 400 类试发参数错误标记为 apiError，交给协调器按规则处理
+  // --------------------------------------------------------------------------
+
+  async function getJSON(url) {
+    let resp;
+    try {
+      resp = await fetch(url);
+    } catch (err) {
+      throw new Error(`网络请求失败（${url.split("?")[0]}）：${err.message || err}`);
+    }
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch (_) {
+      /* 非 JSON 响应按下方状态码处理 */
+    }
+    if (!resp.ok) {
+      const err = new Error(
+        (data && data.error) || `服务器返回 ${resp.status}`
+      );
+      // 试发 / 步骤接口的业务级 4xx：属于可随资料展示的“本次错误”，
+      // 与断网、5xx 等硬失败区分开。
+      err.apiError = resp.status === 400 || resp.status === 404;
+      throw err;
+    }
+    return data;
+  }
+
+  const requestStep = (idx) => getJSON(`/api/steps/${idx}`);
+  const requestProbe = (idx, form) =>
+    getJSON(
+      `/api/probe?step=${idx}&vni=${encodeURIComponent(form.vni)}` +
+        `&mac=${encodeURIComponent(form.mac)}`
+    );
+
+  // --------------------------------------------------------------------------
+  // failure banner
+  // --------------------------------------------------------------------------
+
+  function showBanner(html) {
+    $("net-banner").innerHTML = html;
+    $("net-banner").hidden = false;
+  }
+  function clearBanner() {
+    $("net-banner").hidden = true;
+    $("net-banner").innerHTML = "";
+  }
+
+  function showFetchError({ message, restored }) {
+    const suffix = restored
+      ? `已恢复步骤 <strong>${restored.step}</strong> 与该步的完整排查结果，` +
+        "下一次翻步或试发将从该步开始。"
+      : "当前还没有可展示的完整排查结果，重试成功前页面保持空白。";
+    showBanner(
+      `<span>取数失败：${esc(message)}。${suffix}</span>` +
+        `<button type="button" id="btn-retry" class="retry-btn">重试</button>`
+    );
+    $("btn-retry").addEventListener("click", () => {
+      clearBanner();
+      coord.retry();
+    });
+  }
 
   // --------------------------------------------------------------------------
   // step rendering
   // --------------------------------------------------------------------------
 
   function renderStep(step) {
-    select.value = step.index;
-    $("step-label").textContent = `步骤 ${step.index} / ${META.length - 1}`;
+    syncNav(step.index);
     $("step-title").textContent = step.title;
     $("step-narrative").textContent = step.narrative;
 
@@ -151,35 +196,17 @@
   }
 
   // --------------------------------------------------------------------------
-  // probe
+  // probe rendering
   // --------------------------------------------------------------------------
 
-  $("probe-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const vni = $("in-vni").value.trim();
-    const mac = $("in-mac").value.trim();
-    lastForm = { vni, mac };
-    fetch(
-      `/api/probe?step=${current}&vni=${encodeURIComponent(vni)}` +
-      `&mac=${encodeURIComponent(mac)}`
-    )
-      .then((r) => r.json())
-      .then((d) => (d.error ? renderProbeError(d.error) : renderProbe(d)))
-      .catch((err) => renderProbeError(String(err)));
-  });
-
-  document.querySelectorAll(".chip").forEach((btn) =>
-    btn.addEventListener("click", () => {
-      $("in-vni").value = btn.dataset.vni;
-      $("in-mac").value = btn.dataset.mac;
-      lastForm = { vni: btn.dataset.vni, mac: btn.dataset.mac };
-      $("probe-form").requestSubmit();
-    })
-  );
-
-  function renderProbeError(msg) {
+  function renderProbeError(view) {
+    renderStep(view.stepData);
+    syncForm(view.form);
+    clearBanner();
+    // 参数错误随所选步骤的资料一起展示；不产生结论，也不覆盖上一个完整结果。
     $("probe-results").innerHTML =
-      `<div class="probe-error">输入有误：${esc(msg)}</div>`;
+      `<div class="probe-error">步骤 ${view.step} 试发参数有误（VNI <code>${esc(view.form.vni)}</code>` +
+      ` · MAC <code>${esc(view.form.mac)}</code>）：${esc(view.message)}</div>`;
   }
 
   function renderProbe(data) {
@@ -187,7 +214,8 @@
       ? `${esc(data.actual_vtep)} 的 VNI ${data.vni}`
       : "该 (VNI, MAC) 当前无实际接入";
     const header = `<div class="probe-head">
-        查询：VNI <strong>${data.vni}</strong> · MAC <code>${esc(data.mac)}</code>
+        查询：步骤 <strong>${data.step}</strong> · VNI <strong>${data.vni}</strong>
+        · MAC <code>${esc(data.mac)}</code>
         ｜数据面实际位置：<strong>${actualTxt}</strong>
       </div>`;
     const cards = data.results
@@ -220,6 +248,60 @@
     }[stage] || stage;
   }
 
+  // --------------------------------------------------------------------------
+  // coordinator wiring
+  // --------------------------------------------------------------------------
+
+  const coord = window.VxlabCoord.createCoordinator({
+    maxStep: META.length - 1,
+    initialStep: 0,
+    initialForm: INITIAL_FORM,
+    requestStep,
+    requestProbe,
+    onView({ step, form, stepData, probeData }) {
+      clearBanner();
+      renderStep(stepData);
+      syncForm(form);
+      renderProbe(probeData);
+    },
+    onProbeError: renderProbeError,
+    onFetchError: showFetchError,
+    onStatus({ busy }) {
+      const el = $("req-status");
+      el.textContent = busy ? "请求中…" : "就绪";
+      el.classList.toggle("busy", busy);
+    },
+  });
+
+  $("btn-first").addEventListener("click", () => coord.navigate(0));
+  $("btn-prev").addEventListener("click", () => coord.navigate(coord.current - 1));
+  $("btn-next").addEventListener("click", () => coord.navigate(coord.current + 1));
+  $("btn-last").addEventListener("click", () => coord.navigate(META.length - 1));
+  select.addEventListener("change", (e) => coord.navigate(Number(e.target.value)));
+  document.addEventListener("keydown", (e) => {
+    if (e.target.tagName === "INPUT") return;
+    if (e.key === "ArrowLeft") coord.navigate(coord.current - 1);
+    if (e.key === "ArrowRight") coord.navigate(coord.current + 1);
+  });
+
+  // 只有“提交”（试发按钮或快速填入）才更新最后使用的参数；输入框里未提交
+  // 的内容不会泄漏到后续翻步请求中。
+  $("probe-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    coord.probe({
+      vni: $("in-vni").value.trim(),
+      mac: $("in-mac").value.trim(),
+    });
+  });
+
+  document.querySelectorAll(".chip").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      $("in-vni").value = btn.dataset.vni;
+      $("in-mac").value = btn.dataset.mac;
+      coord.probe({ vni: btn.dataset.vni, mac: btn.dataset.mac });
+    })
+  );
+
   // initial load
-  gotoStep(0);
+  coord.navigate(0);
 })();

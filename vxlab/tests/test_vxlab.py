@@ -8,7 +8,12 @@ import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.join(_HERE, "..")
+sys.path.insert(0, os.path.join(_ROOT, "app"))
+# `python -I` 会忽略 PYTHONPATH；run_local.sh / Dockerfile 之外的本地自测把
+# Flask 装在仓库内的 .pylibs，这里同样补进来，保证一条命令跑全部用例。
+sys.path.insert(0, os.path.abspath(os.path.join(_ROOT, ".pylibs")))
 
 from engine import normalize_mac, normalize_vni, probe, replay  # noqa: E402
 from scenario import build_scenario  # noqa: E402
@@ -182,6 +187,10 @@ class FlaskApiTest(unittest.TestCase):
         resp = self.client.get("/")
         self.assertEqual(resp.status_code, 200)
         self.assertIn("离线 VXLAN".encode(), resp.data)
+        # 页面必须加载并发协调器并具备失败横幅 / 请求状态占位
+        self.assertIn(b"static/coord.js", resp.data)
+        self.assertIn(b'id="net-banner"', resp.data)
+        self.assertIn(b'id="req-status"', resp.data)
 
     def test_scenario_api(self):
         data = self.client.get("/api/scenario").get_json()
@@ -205,8 +214,15 @@ class FlaskApiTest(unittest.TestCase):
         self.assertTrue(by_sender["leaf2"]["delivered"])
 
     def test_probe_api_validation(self):
-        self.assertEqual(self.client.get("/api/probe?step=0&vni=100&mac=zz").status_code, 400)
-        self.assertEqual(self.client.get("/api/probe?step=99&vni=100&mac=" + MOVE).status_code, 400)
+        resp = self.client.get("/api/probe?step=0&vni=100&mac=zz")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("MAC", resp.get_json()["error"])
+        bad_vni = self.client.get("/api/probe?step=0&vni=99999999&mac=" + MOVE)
+        self.assertEqual(bad_vni.status_code, 400)
+        self.assertIn("VNI", bad_vni.get_json()["error"])
+        self.assertEqual(
+            self.client.get("/api/probe?step=99&vni=100&mac=" + MOVE).status_code, 400
+        )
         self.assertEqual(self.client.get("/api/steps/99").status_code, 404)
 
 
